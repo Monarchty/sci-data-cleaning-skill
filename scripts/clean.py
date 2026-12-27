@@ -36,6 +36,7 @@ import sys
 import time
 import unicodedata
 from collections import Counter, OrderedDict
+from decimal import Decimal, InvalidOperation
 
 
 def log(msg):
@@ -50,6 +51,27 @@ def sha256_of(data: bytes) -> str:
 
 # ---------------------------------------------------------------- 编码/分隔符探测
 def detect_encoding(raw: bytes):
+    """先按 BOM/空字节启发式识别 UTF-16/UTF-32，再退回 UTF-8/GB18030/GBK/Latin-1。"""
+    if raw[:2] == b"\xff\xfe":
+        return "utf-16"      # LE BOM
+    if raw[:2] == b"\xfe\xff":
+        return "utf-16"      # BE BOM（utf-16 解码器会依 BOM 处理）
+    if raw[:4] == b"\x00\x00\xfe\xff":
+        return "utf-32"
+    if raw[:4] == b"\xff\xfe\x00\x00":
+        return "utf-32"
+    if raw[:3] == b"\xef\xbb\xbf":
+        return "utf-8-sig"
+    # 无 BOM 的 UTF-16：偶数位或奇数位大量 0x00
+    sample = min(len(raw), 400)
+    if sample >= 8:
+        even_zeros = sum(1 for i in range(0, sample, 2) if raw[i] == 0)
+        odd_zeros = sum(1 for i in range(1, sample, 2) if raw[i] == 0)
+        half = sample // 2
+        if half and odd_zeros > half * 0.3:
+            return "utf-16"
+        if half and even_zeros > half * 0.3:
+            return "utf-16"
     for enc in ("utf-8", "gb18030", "gbk", "latin-1"):
         try:
             raw.decode(enc)
@@ -57,6 +79,22 @@ def detect_encoding(raw: bytes):
         except (UnicodeDecodeError, ValueError):
             continue
     return "undecidable"
+
+
+def post_decode_audit(text: str):
+    """解码后审计：剥离残留 BOM、统计替换符/不可见字符，返回 (清理后文本, 审计标志)。"""
+    flags = []
+    if text.startswith("\ufeff"):
+        text = text.lstrip("\ufeff")
+        flags.append("bom_stripped")
+    n_repl = text.count("\ufffd")
+    if n_repl:
+        flags.append(f"replacement_char_x{n_repl}")
+    # 其他不可见字符（零宽、控制符，除 \t \n \r）
+    invis = re.findall(r"[\u200b-\u200f\ufeff\u0000-\u0008\u000b\u000c\u000e-\u001f]", text)
+    if invis:
+        flags.append(f"invisible_char_x{len(invis)}")
+    return text, flags
 
 
 def detect_delimiter(text: str):
@@ -71,15 +109,16 @@ def detect_delimiter(text: str):
 
 
 def sniff_csv(path: str):
-    """返回 (text, encoding, delimiter)。"""
+    """返回 (text, encoding, delimiter, audit_flags)。"""
     with open(path, "rb") as f:
         raw = f.read()
     enc = detect_encoding(raw)
     if enc == "undecidable":
-        return None, "undecidable", None
+        return None, "undecidable", None, ["encoding_undecidable"]
     text = raw.decode(enc)
+    text, audit_flags = post_decode_audit(text)
     delim = detect_delimiter(text) or ","
-    return text, enc, delim
+    return text, enc, delim, audit_flags
 
 
 # ---------------------------------------------------------------- 数值解析
@@ -105,7 +144,40 @@ def parse_number(s, decimal_comma=False):
         f = float(t)
         return int(f) if f.is_integer() else f
     except ValueError:
+        pass
+    # 数值 + 尾随单位（如 "0 mg/L"、"12.3 μg/mL"、"98.2%"）：按带单位的真值解析，避免误判为缺失/无效
+    m = re.match(r"^([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)\s*([A-Za-zµμ%·/^²³][A-Za-zµμ%·/^²³\-.]*)$", t)
+    if m:
+        try:
+            f = float(m.group(1))
+            return int(f) if f.is_integer() else f
+        except ValueError:
+            return None
+    return None
+
+
+def parse_interval(s):
+    """识别「均值±SD」「区间[a,b]/(a,b)」「a–b(连接号)」等结构化值，返回 dict 或 None。"""
+    if s is None:
         return None
+    t = unicodedata.normalize("NFKC", str(s)).strip()
+    if t == "":
+        return None
+    # 12.3 ± 0.5 / 12.3±0.5
+    m = re.match(r"^([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)\s*[±±]\s*([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)$", t)
+    if m:
+        return {"type": "pm", "value": m.group(1), "uncertainty": m.group(2)}
+    # [11.8, 12.8] / (11.8, 12.8) / [11.8; 12.8]
+    m = re.match(r"^[\[\(]\s*([-+]?\d+(?:\.\d+)?)\s*[,;]\s*([-+]?\d+(?:\.\d+)?)\s*[\]\)]$", t)
+    if m:
+        a, b = m.group(1), m.group(2)
+        return {"type": "interval", "lower": min(a, b, key=float), "upper": max(a, b, key=float)}
+    # 11.8–12.8（连接号）
+    m = re.match(r"^([-+]?\d+(?:\.\d+)?)\s*[–—]\s*([-+]?\d+(?:\.\d+)?)$", t)
+    if m:
+        a, b = m.group(1), m.group(2)
+        return {"type": "interval", "lower": min(a, b, key=float), "upper": max(a, b, key=float)}
+    return None
 
 
 # ---------------------------------------------------------------- 缺失分类
@@ -191,13 +263,14 @@ def run_case(input_path, output_dir, rules, case_json=None):
     # 每个数据文件清洗
     cleaned_tables = {}
     for fp in data_files:
-        text, enc, delim = sniff_csv(fp)
+        text, enc, delim, audit_flags = sniff_csv(fp)
         if text is None:
             uncertainty.append(f"{fp}: encoding_undecidable, skipped")
             continue
         raw_bytes = open(fp, "rb").read()
-        sources.append({"path": fp, "sha256": sha256_of(raw_bytes), "role": "raw", "encoding": enc, "delimiter": delim})
-        run_log_lines.append(log(f"read {fp} enc={enc} delim={delim!r} sha256={sha256_of(raw_bytes)[:12]}"))
+        sources.append({"path": fp, "sha256": sha256_of(raw_bytes), "role": "raw",
+                        "encoding": enc, "delimiter": delim, "decode_audit": audit_flags})
+        run_log_lines.append(log(f"read {fp} enc={enc} delim={delim!r} audit={audit_flags} sha256={sha256_of(raw_bytes)[:12]}"))
 
         header, body, err = read_table(text, delim, enc)
         if err:
@@ -207,13 +280,14 @@ def run_case(input_path, output_dir, rules, case_json=None):
 
         missing_lookup = build_missing_lookup(rules)
         numeric_cols = set(rules.get("numeric_columns", []))
+        id_cols = set(rules.get("id_columns", [])) | set(rules.get("primary_keys", []))
         decimal_comma_cols = set(rules.get("decimal_comma_columns", []))
         bounds = rules.get("bounds", {})
         primary_keys = rules.get("primary_keys", [])
         keep_dup = rules.get("keep_duplicate", "most_complete")
         unit_map = rules.get("unit_conversions", {})
 
-        # 数值化（不填补）
+        # 数值化（不填补；ID 列保留前导零绝不转数值；无法解析标 invalid）
         parsed = []
         for ri, row in enumerate(body):
             pr = []
@@ -223,12 +297,16 @@ def run_case(input_path, output_dir, rules, case_json=None):
                     pr.append({"raw": cell, "kind": "missing", "missing_type": mcat, "value": None})
                     continue
                 col = header[ci] if ci < len(header) else f"col{ci}"
-                if col in numeric_cols:
+                if col in numeric_cols and col not in id_cols:
+                    iv = parse_interval(cell)
+                    if iv is not None:
+                        pr.append({"raw": cell, "kind": "interval", "value": iv})
+                        continue
                     num = parse_number(cell, decimal_comma=(col in decimal_comma_cols))
                     if num is not None:
                         pr.append({"raw": cell, "kind": "number", "value": num})
                     else:
-                        pr.append({"raw": cell, "kind": "text", "value": cell})
+                        pr.append({"raw": cell, "kind": "missing", "missing_type": "invalid", "value": None})
                 else:
                     pr.append({"raw": cell, "kind": "text", "value": cell})
             parsed.append(pr)
@@ -287,18 +365,29 @@ def run_case(input_path, output_dir, rules, case_json=None):
                         dup_groups.append({"key": list(norm_key), "rows": rows, "type": "fuzzy", "keep": None,
                                            "note": "keys match, values differ; kept separately"})
 
-        # 单位换算（可逆三列）
+        # 单位换算（仿射 scale*值+offset，用 Decimal 保精度；保留原值/换算值/scale/offset）
         conversions = []
         for col in numeric_cols:
             ci = header.index(col) if col in header else None
             if ci is None:
                 continue
-            for target_unit, factor in unit_map.get(col, {}).items():
+            for target_unit, spec in unit_map.get(col, {}).items():
+                if isinstance(spec, dict):
+                    scale = Decimal(str(spec.get("scale", spec.get("factor", 1))))
+                    offset = Decimal(str(spec.get("offset", 0)))
+                else:
+                    scale = Decimal(str(spec))
+                    offset = Decimal(0)
                 for i, p in enumerate(parsed):
                     if p[ci]["kind"] == "number":
-                        conversions.append({"row": i, "field": col, "original_value": p[ci]["value"],
-                                            "factor": factor, "target_unit": target_unit,
-                                            "converted_value": p[ci]["value"] * factor})
+                        try:
+                            conv = Decimal(str(p[ci]["value"])) * scale + offset
+                            conversions.append({"row": i, "field": col, "original_value": p[ci]["value"],
+                                                "scale": str(scale), "offset": str(offset),
+                                                "target_unit": target_unit, "converted_value": str(conv)})
+                        except InvalidOperation:
+                            conversions.append({"row": i, "field": col, "original_value": p[ci]["value"],
+                                                "target_unit": target_unit, "error": "decimal_conversion_failed"})
 
         # 写出清洗表（缺失保留原值并加缺失类型列；数值列输出数值，不转文本）
         out_header = header + [f"__missing_type__{c}" for c in header]
@@ -316,21 +405,41 @@ def run_case(input_path, output_dir, rules, case_json=None):
             w.writerow(out_header)
             w.writerows(out_rows)
 
+        # 无损读回校验：前导零 ID、±区间、数值精度经 CSV 往返后是否一致
+        readback_ok = True
+        readback_note = "ok"
+        with open(cleaned_path, "r", newline="", encoding="utf-8") as f:
+            rb_rows = list(csv.reader(f))
+        if len(rb_rows) != len(out_rows) + 1:
+            readback_ok, readback_note = False, f"row_count {len(rb_rows)} != {len(out_rows) + 1}"
+        else:
+            for ri, rr in enumerate(rb_rows[1:]):
+                for cj in range(min(len(rr), len(out_rows[ri]))):
+                    if rr[cj] != ("" if out_rows[ri][cj] is None else str(out_rows[ri][cj])):
+                        readback_ok, readback_note = False, f"cell mismatch r{ri}c{cj}: {rr[cj]!r} != {out_rows[ri][cj]!r}"
+                        break
+                if not readback_ok:
+                    break
+        if not readback_ok:
+            uncertainty.append(f"{fp}: lossless_readback_failed ({readback_note})")
+        run_log_lines.append(log(f"write {cleaned_rel} readback={readback_ok}"))
+
         # 质量报告数字（从清洗表重算）
         qr = build_quality_report(header, parsed, outlier_report, dup_groups, conversions)
 
         cleaned_tables[os.path.basename(fp)] = {
             "cleaned_file": cleaned_rel, "header": header, "n_rows": len(body),
-            "missing": qr["missing"], "descriptive": qr["descriptive"],
+            "missing": qr["missing"], "descriptive": qr["descriptive"], "intervals": qr["intervals"],
             "outliers": qr["outliers"], "duplicates": qr["duplicates"],
-            "conversions": qr["conversions"],
+            "conversions": qr["conversions"], "readback_ok": readback_ok,
             "outlier_details": outlier_report, "dup_groups": dup_groups, "conversion_details": conversions,
         }
 
         change_records.append({"file": os.path.basename(fp),
                                "outlier_flagged": len(outlier_report),
                                "duplicate_groups": len(dup_groups),
-                               "conversions": len(conversions)})
+                               "conversions": len(conversions),
+                               "readback_ok": readback_ok})
 
     # 写质量报告
     qr_path = os.path.join(output_dir, "quality_report.json")
@@ -395,6 +504,7 @@ def choose_keep(rows, parsed, keep_dup):
 def build_quality_report(header, parsed, outlier_report, dup_groups, conversions):
     missing = {}
     descriptive = {}
+    intervals = {}
     for ci, col in enumerate(header):
         counts = Counter(p[ci].get("missing_type") for p in parsed if p[ci]["kind"] == "missing")
         n = len(parsed)
@@ -408,14 +518,19 @@ def build_quality_report(header, parsed, outlier_report, dup_groups, conversions
         if nums:
             descriptive[col] = {
                 "n_valid": len(nums),
+                "n_true_zero": sum(1 for v in nums if v == 0),
                 "mean": round(sum(nums) / len(nums), 6),
                 "min": min(nums),
                 "max": max(nums),
                 "note": "descriptive statistics over valid (non-missing) values only; no population inference",
             }
+        ivs = [p[ci]["value"] for p in parsed if p[ci]["kind"] == "interval"]
+        if ivs:
+            intervals[col] = {"count": len(ivs), "types": Counter(iv["type"] for iv in ivs)}
     return {
         "missing": missing,
         "descriptive": descriptive,
+        "intervals": intervals,
         "outliers": {"total": len(outlier_report),
                      "bounds_violation": sum(1 for o in outlier_report if o["type"] == "bounds_violation"),
                      "distribution_outlier": sum(1 for o in outlier_report if o["type"] == "distribution_outlier")},
@@ -451,7 +566,12 @@ def render_quality_md(case_id, tables):
         if t.get("descriptive"):
             lines.append("- 有效值描述统计（仅有效值，非总体推断）：")
             for col, d in t["descriptive"].items():
-                lines.append(f"  - `{col}`：n={d['n_valid']}，均值={d['mean']}，min={d['min']}，max={d['max']}")
+                lines.append(f"  - `{col}`：n={d['n_valid']}（其中真零 {d.get('n_true_zero', 0)}），均值={d['mean']}，min={d['min']}，max={d['max']}")
+        if t.get("intervals"):
+            lines.append("- ±/区间值（保留为结构化值，未破坏）：")
+            for col, iv in t["intervals"].items():
+                lines.append(f"  - `{col}`：{iv['count']} 条（{dict(iv['types'])}）")
+        lines.append(f"- 无损读回：{'通过' if t.get('readback_ok') else '失败'}")
         lines.append("")
     lines.append("## 数字一致性自检")
     lines.append("- 本报告所有数字均由清洗表实时重算得到，未手写。")
