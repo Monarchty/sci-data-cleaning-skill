@@ -12,16 +12,15 @@
 
 **用法**：`SKILL.md` 是入口（带 `name`/`description` YAML frontmatter），平台把它作为 Skill 加载。运行时读取 `/input/case.json` 与 `task.md`，在 `/app/work` 干活，产物写入 `/app/output`，其中 `result.json` 必须含 `case_id` 与全部 `output_contract` 字段。
 
-**关键流程**（八步，见 `SKILL.md`）：
-0. 盘点输入（case_id、output_contract、数据文件、字典、单位/QC 规则、工单）；
+**关键流程**（见 `SKILL.md`）：
+0. 盘点输入（case_id、output_contract、数据文件、字典、单位/QC 规则、**cleaning workorder**）；
 1. 探测编码/分隔符并读入，保存原始快照与 SHA-256；
 2. 逐字段建/读数据字典（类型、单位、允许范围、缺失码图例、QC 规则、主键）；
-3. 缺失值分类不填补（`entry_missing`/`not_detected`/`below_lod`/`true_zero`）；
-4. 异常值双重判定（物理界限 + n≥8 的分布诊断），只 keep/flag/cap 并写理由；
-5. 按真实主键去重（规范化 + 精确/近似 + 跨批次不合并）；
-6. 格式/单位转换可逆不丢精度（保留「原值/换算值/因子」三列）；
-7. 生成与结果表同源的质量报告并做一致性自检；
-8. 写清洗表、规则表、报告、日志、变更记录与 `result.json`。
+3. **逐条执行案例自带 workorder**（权威步骤），通用规则只在工单未覆盖时兜底；
+4. 转录/存储故障修复（乱码、数字存文本、小数/千分位、符号丢失、单位混写、合计≠分项和）；
+5. 缺失值分类不填补；异常判定以 QC 规则/物理界限优先；按真实主键去重；单位换算保留可逆三列；
+6. 生成与结果表同源的质量报告并做一致性自检；
+7. 写清洗表、规则表、报告、日志、变更记录与 `result.json`（含 case_id + 全部 output_contract 字段）。
 
 **输入**：案例 JSON + 表格文件（CSV/TSV/文本，可能含编码/分隔符/单位故障）。
 **输出**：清洗表、规则表、质量报告（Markdown+JSON）、运行日志、变更记录、原始快照、`result.json`。
