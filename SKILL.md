@@ -1,12 +1,13 @@
 ---
 name: scientific-data-cleaning
 description: >-
-  科研数据清洗与处理。用于把已发表/汇总的科研表格从「脏数据」变成可复核、可直接支撑下游统计的干净数据：
-  从数据字典出发，区分缺失类型（未检测/低于检出限/录入缺失/真值0），做异常值判定、近似与精确去重、
-  格式与单位转换，并生成与结果表数字一致的数据质量报告。Use when the case requires cleaning
-  tabular scientific data with missing-value codes, outliers, duplicate records, unit or encoding
-  faults, and a field-level quality report; the skill enforces a dictionary-first,
-  no-imputation, fully-auditable pipeline.
+  科研数据清洗与处理。用于把已发表/汇总科研表格的转录数据（含注入的存储/编码故障）变成可复核、可直接支撑
+  下游统计的干净数据：先按数据字典与清洗工单识别并修复转录/存储/编码故障，再区分缺失类型（未检测/低于
+  检出限/录入缺失/真值0）、按单位/QC 规则做异常值判定、按真实主键做精确与近似去重、做可逆的单位换算，
+  并生成与结果表数字一致的数据质量报告。Use when the case provides transcribed published/aggregate
+  tables with injected storage or encoding faults plus a data dictionary, per-metric unit/QC rules,
+  and a cleaning workorder; the skill enforces dictionary-first, no-imputation, no-population-inference,
+  and a fully-auditable, reproducible pipeline.
 ---
 
 # 科研数据清洗与处理
@@ -35,10 +36,12 @@ description: >-
 - 列出所有实际存在的文件；**读取真实文件内容**，不要根据文件名的领域标签猜测内容。
 - 找不到字典/规则/工单时，先报告「材料缺失」，不要自行杜撰规则。
 
-### 第 1 步　解析与快照
+### 第 1 步　解析、快照与转录/存储故障检测
 - 探测编码（UTF-8 / GBK / GB18030 / Latin-1），记录原始编码；探测分隔符（逗号 / 制表符 / 分号）与是否含表头。
 - 用显式参数读入（`encoding`、`sep`、`header`、`dtype` 不自动推断数值），避免静默解析损失。
 - 保存**原始快照**（原文 + SHA-256），记录行数、列数、列名清单。任何后续步骤都在副本上进行。
+- **按 `references/transcription-faults.md` 逐类检测注入的存储/编码故障**：乱码、全角/半角、不可见字符、数字存为文本、小数/千分位错乱、科学计数法损坏、符号丢失/翻转、前导/尾随零丢失、分隔符错误、表头错位、单位混写、合计≠分项和等。
+- 每处检测到的故障记入变更记录（原值 → 修复值 → 规则 → 依据 → 位置），修复前不覆盖原始快照。
 
 ### 第 2 步　建/读数据字典
 对每个字段登记：字段名、中文/规范名、类型（数值/文本/日期/分类/主键）、单位、允许范围（物理上下限）、缺失码图例、QC 规则、是否主键。
@@ -57,15 +60,16 @@ description: >-
 - 每个字段统计：缺失总数、各缺失类别计数、缺失率（分母 = 应观测记录数，写清分母口径）。
 - 若某字段全缺失，保留该列并标注 `all_missing`，不删除列，不编造。
 
-### 第 4 步　异常值：界限 + 分布双重判定
-- 先查**物理/领域界限**（来自字典/单位规则）：如浓度非负、百分比 ∈ [0,100]、计数为非负整数、日期在合理区间。越界 → 记为 `bounds_violation`。
-- 再查**分布诊断**（对同单位、同批次的该字段）：用中位数/MAD 或四分位距（IQR）标记离群，写清阈值与依据。小样本（n<8）不做分布判定，只做界限判定并说明。
-- 判定动作只能三选一并写理由：`keep`（合理高值，如真实极端观测）、`flag`（保留原值但标记待人工确认）、`cap/remove`（可证明的录入/加样错误）。
+### 第 4 步　异常值：单位/QC 规则优先，分布诊断次之
+- **先查单位/QC 规则与物理界限**（来自字典/单位规则）：如浓度非负、百分比 ∈ [0,100]、计数为非负整数、SD ≥ 0、日期在合理区间、合计=分项和。违反 → 记为 `bounds_violation` 或 `consistency_violation`，逐条写理由。
+- **聚合表特有**：优先做「表内数值一致性」检查（合计 vs 分项、均值/标准差是否自洽、单位量纲是否匹配），而不是把整表当原始样本做分布诊断。
+- **再做分布诊断**（仅当字段是真正的同单位同批次样本、且 n≥8 时才做）：用中位数/MAD 或 IQR 标记离群，写清阈值与依据；n<8 只做规则/界限判定并说明。
+- 判定动作只能三选一并写理由：`keep`（合理高值）、`flag`（保留原值但标记待人工确认）、`cap/remove`（可证明的录入/转写错误）。
 - **绝不**只因为「离群」就删除或改值；绝不静默盖帽。
 
 ### 第 5 步　重复记录：真实主键 + 近似匹配
-- 从字典/工单确定**真实主键**（样品编号、时间戳、受试者标识、批次等）。两行「看着像」但属于不同批次/时间点的，不合并。
-- 先做主键**规范化**再比对：去首尾空格、统一全角/半角、统一大小写、剥离单位后缀（如 `1 mg/L` vs `1mg/l`）。
+- 从字典/工单确定**真实主键**（样品编号、时间戳、受试者标识、批次等）；**聚合表的主键通常是「指标名 × 单位 × 条件/组别 × 时间点」的组合**，两行「看着像」但属于不同批次/组别/时间点的，不合并。
+- 先做主键**规范化**再比对：去首尾空格、统一全角/半角、统一大小写、剥离单位后缀（如 `1 mg/L` vs `1mg/l`）、统一指标名与日期写法。
 - 精确重复：主键与全部值一致 → 保留一条（规则：优先保留信息最全/来源可追溯的一条，写清保留依据）。
 - 近似重复：主键一致但个别字段写法不同（单位写法、大小写、日期格式）→ 归一化后比对，保留最完整/最一致的一条，记录差异字段。
 - 输出**重复组清单**：组号、成员行号、判定类型（exact/fuzzy）、保留哪条、理由。
@@ -118,4 +122,4 @@ description: >-
 - [ ] 原始快照、哈希、规则表、日志、变更记录齐全
 - [ ] `result.json` 含 `case_id` 与全部 `output_contract` 字段
 
-详细判定规则见 `references/cleaning-rules.md`；`result.json` 的字段约定见 `references/output-contract.md`；可直接运行的参考实现见 `scripts/clean.py`。
+详细判定规则见 `references/cleaning-rules.md`；转录/存储故障目录见 `references/transcription-faults.md`；`result.json` 的字段约定见 `references/output-contract.md`；可直接运行的参考实现见 `scripts/clean.py`。
