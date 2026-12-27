@@ -321,8 +321,9 @@ def run_case(input_path, output_dir, rules, case_json=None):
 
         cleaned_tables[os.path.basename(fp)] = {
             "cleaned_file": cleaned_rel, "header": header, "n_rows": len(body),
-            "missing": qr["missing"], "outliers": qr["outliers"],
-            "duplicates": qr["duplicates"], "conversions": qr["conversions"],
+            "missing": qr["missing"], "descriptive": qr["descriptive"],
+            "outliers": qr["outliers"], "duplicates": qr["duplicates"],
+            "conversions": qr["conversions"],
             "outlier_details": outlier_report, "dup_groups": dup_groups, "conversion_details": conversions,
         }
 
@@ -393,6 +394,7 @@ def choose_keep(rows, parsed, keep_dup):
 
 def build_quality_report(header, parsed, outlier_report, dup_groups, conversions):
     missing = {}
+    descriptive = {}
     for ci, col in enumerate(header):
         counts = Counter(p[ci].get("missing_type") for p in parsed if p[ci]["kind"] == "missing")
         n = len(parsed)
@@ -402,8 +404,18 @@ def build_quality_report(header, parsed, outlier_report, dup_groups, conversions
             "missing_rate": round(sum(counts.values()) / n, 4) if n else None,
             "denominator": n,
         }
+        nums = [p[ci]["value"] for p in parsed if p[ci]["kind"] == "number"]
+        if nums:
+            descriptive[col] = {
+                "n_valid": len(nums),
+                "mean": round(sum(nums) / len(nums), 6),
+                "min": min(nums),
+                "max": max(nums),
+                "note": "descriptive statistics over valid (non-missing) values only; no population inference",
+            }
     return {
         "missing": missing,
+        "descriptive": descriptive,
         "outliers": {"total": len(outlier_report),
                      "bounds_violation": sum(1 for o in outlier_report if o["type"] == "bounds_violation"),
                      "distribution_outlier": sum(1 for o in outlier_report if o["type"] == "distribution_outlier")},
@@ -436,6 +448,10 @@ def render_quality_md(case_id, tables):
         d = t["duplicates"]
         lines.append(f"- 重复：{d['groups']} 组（精确 {d['exact']}，近似 {d['fuzzy']}）")
         lines.append(f"- 换算：共 {t['conversions']['total']} 笔")
+        if t.get("descriptive"):
+            lines.append("- 有效值描述统计（仅有效值，非总体推断）：")
+            for col, d in t["descriptive"].items():
+                lines.append(f"  - `{col}`：n={d['n_valid']}，均值={d['mean']}，min={d['min']}，max={d['max']}")
         lines.append("")
     lines.append("## 数字一致性自检")
     lines.append("- 本报告所有数字均由清洗表实时重算得到，未手写。")
